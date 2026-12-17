@@ -21,6 +21,7 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then sudo apt-get update && sudo apt-get install -y tmux; else brew install tmux; fi
       - name: Core tests
+        timeout-minutes: 8
         env:
           TERM: xterm-256color
         # One thread, names printed as each test starts: a hang shows which test it was.
