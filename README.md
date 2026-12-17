@@ -44,7 +44,13 @@ A first-launch tour covers the basics. Settings › General can install the `hot
 
 ## Build from source
 
-You need Rust (stable), Node 20+, and Tauri's [platform prerequisites](https://tauri.app/start/prerequisites/).
+On macOS or Linux, this installs what's missing (Homebrew or your package manager, Rust, Node, tmux, Tauri's libraries), clones the repo and builds the app. It uses `sudo` on Linux for packages.
+
+```
+curl -fsSL https://raw.githubusercontent.com/Seglectic/HotSwap/main/tools/build.sh | sh
+```
+
+Prefer to do it by hand? You need Rust (stable), Node 20+, and Tauri's [platform prerequisites](https://tauri.app/start/prerequisites/):
 
 ```
 cd app
