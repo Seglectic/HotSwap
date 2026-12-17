@@ -61,7 +61,18 @@ cd "$dir/app"
 
 say "Building (the first build takes several minutes)"
 npm install --no-audit --no-fund
-npx tauri build
-
-say "Done. Installers and the app are in $dir/target/release/bundle"
-echo "Hot Swap also needs Claude Code or Codex installed to run agents."
+if [ "$os" = Darwin ]; then
+  # Just the .app: skips the disk-image step, which pops open an installer window.
+  npx tauri build --bundles app
+  app="$dir/target/release/bundle/macos/Hot Swap.app"
+  say "Built: $app"
+  echo "Drag it to Applications if you like. Hot Swap also needs Claude Code or Codex to run agents."
+  say "Starting Hot Swap"
+  open "$app"
+else
+  npx tauri build --no-bundle
+  say "Built: $dir/target/release/hotswap"
+  echo "Hot Swap also needs Claude Code or Codex to run agents."
+  say "Starting Hot Swap"
+  nohup "$dir/target/release/hotswap" >/dev/null 2>&1 &
+fi

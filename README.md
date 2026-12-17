@@ -44,7 +44,7 @@ A first-launch tour covers the basics. Settings › General can install the `hot
 
 ## Build from source
 
-On macOS or Linux, this installs what's missing (Homebrew or your package manager, Rust, Node, tmux, Tauri's libraries), clones the repo and builds the app. It uses `sudo` on Linux for packages.
+On macOS or Linux, this installs what's missing (Homebrew or your package manager, Rust, Node, tmux, Tauri's libraries), clones the repo, builds the app and starts it. On macOS it leaves `Hot Swap.app` in `HotSwap/target/release/bundle/macos`; on Linux the program is `HotSwap/target/release/hotswap`. It uses `sudo` on Linux for packages.
 
 ```
 curl -fsSL https://raw.githubusercontent.com/Seglectic/HotSwap/main/tools/build.sh | sh
@@ -56,7 +56,7 @@ Prefer to do it by hand? You need Rust (stable), Node 20+, and Tauri's [platform
 cd app
 npm install
 npx tauri dev      # run
-npx tauri build    # installers in target/release/bundle
+npx tauri build    # installers (.dmg, .deb, AppImage) in target/release/bundle
 ```
 
 Tests: `cargo test -p hotswap-core`. Read-only probes: `cargo run -p hotswap-core --example scan|records|sessions|usage|deps`.
