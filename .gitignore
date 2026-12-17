@@ -1,0 +1,7 @@
+target/
+node_modules/
+# build output and generated files
+app/dist/
+app/src-tauri/gen/
+# local desktop metadata (KDE folder colour)
+.directory

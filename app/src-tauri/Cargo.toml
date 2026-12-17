@@ -1,0 +1,17 @@
+[package]
+name = "hotswap"
+version = "0.7.5"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hotswap-core = { path = "../../core" }
+
+# Raw access to the WebKit view on Linux (same version Tauri uses), to lift WebKit's 60 fps cap.
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = "3.1"

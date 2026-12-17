@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HotSwap</title>
+  <link rel="stylesheet" href="/src/style.css">
+</head>
+<body>
+  <header id="bar">
+    <h1><span class="hot">Hot</span>Swap</h1>
+    <button id="vitals" aria-expanded="false" aria-controls="usagePanel" title="Plan usage (click for details)">
+      <div class="meter hp" data-agent="claude" data-win="five_hour"><span class="lbl">5H</span><div class="track"><i></i></div><span class="val">—</span></div>
+    </button>
+    <div id="usagePanel" hidden></div>
+    <input type="search" id="search" placeholder="Search  ( / )" aria-label="Search projects" autocomplete="off">
+    <span id="count" class="dim"></span>
+    <button id="newBtn" title="New project (or, on the sandbox, a new experiment)">+ New</button>
+    <button id="backBtn" hidden title="Back to the main board (Esc)">← Projects</button>
+    <button id="settingsBtn" title="Settings (,)" aria-label="Settings">⚙</button>
+  </header>
+
+  <div id="layout">
+    <aside id="left" class="panel" aria-label="Selected project"></aside>
+    <div id="stage" tabindex="0" aria-label="Project board. Arrows select, Shift+arrows move, Enter opens, Q queues."></div>
+    <section id="console" class="panel" aria-label="Console">
+      <div class="resizer" data-resize="console" title="Drag to resize · double-click to reset"></div>
+      <h2>Console</h2>
+      <div id="active" class="drop"></div>
+      <div id="questions"></div>
+      <h3>Queue</h3>
+      <ol id="queue" class="queue drop"></ol>
+      <div id="fps" hidden class="dim small" title="Rendered frames per second · animation loop rate (the display refresh WebKit gives the page) · average render time · draw calls. Idle = nothing is moving, so nothing is drawn."></div>
+    </section>
+    <div id="modal" role="dialog" aria-modal="true" aria-hidden="true"></div>
+    <aside id="settings" hidden aria-label="Settings"></aside>
+  </div>
+
+  <div id="ctxmenu" hidden role="menu"></div>
+  <div id="tip" hidden role="tooltip"></div>
+  <div id="tutorial" hidden role="dialog" aria-modal="true" aria-label="Welcome to Hot Swap"></div>
+  <div id="depsBox" hidden role="dialog" aria-modal="true" aria-label="Missing programs"></div>
+  <div id="newProject" hidden role="dialog" aria-label="New project"></div>
+  <div id="tip" hidden></div>
+  <div id="toast" hidden></div>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

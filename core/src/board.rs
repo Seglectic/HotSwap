@@ -1,0 +1,114 @@
+//! The board as any front end sees it: one [`Card`] per folder, merged from the scan,
+//! repo records and Hot Swap's own store. Desktop, VR or an HTTP client all use this.
+
+use serde::Serialize;
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::check::GitState;
+use crate::directory::Shell;
+use crate::records;
+use crate::scan::scan;
+use crate::store::{HistoryEntry, Store};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Card {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub path: PathBuf,
+    pub shell: Shell,
+    /// `override` (set in Hot Swap), `directory` (KDE `.directory`) or `none`.
+    pub shell_source: &'static str,
+    pub icon: Option<String>,
+    pub git: GitState,
+    /// Manual next step if set, else the repo's suggested one.
+    pub next_step: Option<String>,
+    /// `manual`, `records` or `none`.
+    pub next_source: &'static str,
+    pub open_items: usize,
+    /// Current phase or milestone, from the records.
+    pub active_phase: Option<String>,
+    /// Uses the unified `plan/PLAN.md`.
+    pub template: bool,
+    pub done_items: usize,
+    /// Record files found (e.g. `TASKS.md`).
+    pub sources: Vec<String>,
+    pub hidden: bool,
+    pub external: bool,
+    pub pos: Option<[f32; 2]>,
+    pub pose: Option<[f32; 7]>,
+    pub last_handoff: Option<HistoryEntry>,
+    /// The Sandbox case (opens the sandbox board).
+    pub case: bool,
+    /// For a mini project, the case it sits in (`Sandbox`); shown only on that board.
+    pub group: Option<String>,
+}
+
+/// Scan `root`, give new folders ids (saved), and build the cards.
+pub fn build(store: &mut Store, root: &Path) -> io::Result<Vec<Card>> {
+    let entries = scan(root)?;
+    if store.sync_projects(entries.iter().map(|e| e.name.as_str())) {
+        store.save()?;
+    }
+
+    let mut last: HashMap<String, HistoryEntry> = HashMap::new();
+    for h in store.history() {
+        last.insert(h.project_id.clone(), h); // oldest first, so the newest wins
+    }
+
+    let cards = std::thread::scope(|s| {
+        let handles: Vec<_> = entries
+            .into_iter()
+            .map(|e| s.spawn(move || {
+                let rec = records::read(&e.path);
+                (e, rec)
+            }))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                let (e, rec) = h.join().expect("records thread panicked");
+                let meta = store.state.projects[&e.name].clone();
+                let override_shell = meta.color.as_deref().and_then(Shell::from_name);
+                let manual = meta.next_step.clone().filter(|s| !s.trim().is_empty());
+                let suggested = rec.suggested_next();
+                let next_source = if manual.is_some() {
+                    "manual"
+                } else if suggested.is_some() {
+                    "records"
+                } else {
+                    "none"
+                };
+                let open = rec.items.iter().filter(|i| i.status.is_open()).count();
+                Card {
+                    active_phase: rec.active_phase.clone(),
+                    description: rec.description.clone(),
+                    template: rec.template,
+                    last_handoff: last.get(&meta.id).cloned(),
+                    id: meta.id,
+                    next_step: manual.or(suggested),
+                    next_source,
+                    open_items: open,
+                    done_items: rec.items.len() - open,
+                    sources: rec.sources,
+                    hidden: meta.hidden,
+                    external: meta.external,
+                    pos: meta.pos,
+                    pose: meta.pose,
+                    name: e.name,
+                    path: e.path,
+                    shell: override_shell.unwrap_or(e.shell),
+                    shell_source: if override_shell.is_some() { "override" } else if e.icon.is_some() && e.shell != Shell::Neutral { "directory" } else { "none" },
+                    icon: e.icon,
+                    git: e.git,
+                    case: e.case,
+                    group: e.group,
+                }
+            })
+            .collect()
+    });
+    Ok(cards)
+}
+

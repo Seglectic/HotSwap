@@ -1,0 +1,62 @@
+name: Release
+
+# Push a tag like v0.7.5 (or run this by hand) to build installers and attach them to a draft
+# GitHub release. macOS and Linux only: Hot Swap runs agents in tmux and detects them with
+# Unix tools, so there is no Windows build yet (see the README).
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            args: --target aarch64-apple-darwin
+            rust_targets: aarch64-apple-darwin
+          - os: macos-latest
+            args: --target x86_64-apple-darwin
+            rust_targets: x86_64-apple-darwin
+          - os: ubuntu-22.04
+            args: ''
+            rust_targets: ''
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux libraries for Tauri
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+      - uses: swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Install front-end packages
+        working-directory: app
+        run: npm ci
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: app
+          tagName: ${{ github.ref_name }}
+          releaseName: 'Hot Swap ${{ github.ref_name }}'
+          releaseBody: |
+            Downloads for macOS (Apple Silicon and Intel) and Linux. Windows isn't supported yet.
+
+            Needs tmux and git, plus Claude Code or Codex. On macOS the app isn't signed: right-click it and choose Open the first time. See the README.
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }}

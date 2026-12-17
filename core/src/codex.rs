@@ -1,0 +1,441 @@
+//! Live Codex sessions. Codex's background app-server knows every session it has loaded and
+//! whether it's working, idle or waiting on you; it's asked over its control socket
+//! (a websocket on a Unix socket, read-only calls). It keeps closed sessions loaded, so one
+//! counts as live only if it's working or a `codex` process is open on it. Runs that bypass
+//! the server (`codex exec`, `--no-daemon`) are found by the session log they hold open.
+//! Messages go through `codex queue`.
+
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use crate::sessions::{message, one_line, project_of, projects_in, rank_projects, tail_cached, FeedLine, Session, Tail};
+
+const TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_MESSAGE: u64 = 4 * 1024 * 1024;
+
+fn codex_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
+}
+
+// ---------- the app-server ----------
+
+fn write_frame(s: &mut impl Write, text: &str) -> io::Result<()> {
+    let n = text.len();
+    let mut f = vec![0x81u8]; // one final text frame
+    if n < 126 {
+        f.push(0x80 | n as u8);
+    } else {
+        f.push(0x80 | 126);
+        f.extend((n as u16).to_be_bytes());
+    }
+    f.extend([0u8; 4]); // clients must mask; an all-zero mask leaves the text as it is
+    f.extend(text.as_bytes());
+    s.write_all(&f)
+}
+
+/// The next text message, reassembled; control frames are skipped.
+fn read_message(s: &mut impl Read) -> io::Result<String> {
+    let mut text = Vec::new();
+    loop {
+        let mut head = [0u8; 2];
+        s.read_exact(&mut head)?;
+        let mut n = u64::from(head[1] & 0x7f);
+        if n == 126 {
+            let mut b = [0u8; 2];
+            s.read_exact(&mut b)?;
+            n = u64::from(u16::from_be_bytes(b));
+        } else if n == 127 {
+            let mut b = [0u8; 8];
+            s.read_exact(&mut b)?;
+            n = u64::from_be_bytes(b);
+        }
+        if n + text.len() as u64 > MAX_MESSAGE {
+            return Err(io::Error::other("message too large"));
+        }
+        let mut body = vec![0; n as usize];
+        s.read_exact(&mut body)?;
+        match head[0] & 0x0f {
+            0 | 1 => text.extend(body),
+            8 => return Err(io::Error::other("closed")),
+            _ => continue,
+        }
+        if head[0] & 0x80 != 0 {
+            return Ok(String::from_utf8_lossy(&text).into_owned());
+        }
+    }
+}
+
+fn call(s: &mut UnixStream, id: u64, method: &str, params: Value) -> io::Result<Value> {
+    write_frame(s, &json!({"id": id, "method": method, "params": params}).to_string())?;
+    loop {
+        let v: Value = serde_json::from_str(&read_message(s)?).map_err(io::Error::other)?;
+        if v.get("id").and_then(Value::as_u64) == Some(id) && v.get("method").is_none() {
+            return v.get("result").cloned().ok_or_else(|| io::Error::other("error reply"));
+        }
+    }
+}
+
+/// How long a failed read of the app-server may fall back on its last answer, so a slow or
+/// busy server doesn't make every Codex session vanish from the list for a poll.
+const KEEP_LAST: Duration = Duration::from_secs(15);
+
+/// Metadata for every session the app-server has loaded; empty if it isn't running.
+fn loaded_threads() -> Vec<Value> {
+    static LAST: Mutex<Option<(Instant, Vec<Value>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match read_threads() {
+        Ok(v) => {
+            *last = Some((Instant::now(), v.clone()));
+            v
+        }
+        Err(_) => last.as_ref().filter(|(at, _)| at.elapsed() < KEEP_LAST).map(|(_, v)| v.clone()).unwrap_or_default(),
+    }
+}
+
+fn read_threads() -> io::Result<Vec<Value>> {
+    fn run() -> io::Result<Vec<Value>> {
+        let sock = codex_home().ok_or_else(|| io::Error::other("no home"))?.join("app-server-control/app-server-control.sock");
+        let mut s = UnixStream::connect(sock)?;
+        s.set_read_timeout(Some(TIMEOUT))?;
+        s.set_write_timeout(Some(TIMEOUT))?;
+        s.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: aG90c3dhcC1ob3Rzd2FwIQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")?;
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") && head.len() < 4096 {
+            let mut b = [0u8];
+            s.read_exact(&mut b)?;
+            head.push(b[0]);
+        }
+        if !head.starts_with(b"HTTP/1.1 101") {
+            return Err(io::Error::other("no websocket"));
+        }
+        call(&mut s, 1, "initialize", json!({"clientInfo": {"name": "hotswap", "title": "Hot Swap", "version": "0.1.0"}}))?;
+        write_frame(&mut s, r#"{"method":"initialized"}"#)?;
+        let list = call(&mut s, 2, "thread/loaded/list", json!({}))?;
+        let mut out = Vec::new();
+        for (i, id) in list["data"].as_array().into_iter().flatten().enumerate() {
+            if let Ok(mut r) = call(&mut s, 10 + i as u64, "thread/read", json!({"threadId": id, "includeTurns": false})) {
+                out.push(r["thread"].take());
+            }
+        }
+        Ok(out)
+    }
+    run()
+}
+
+// ---------- processes ----------
+
+/// A running `codex` command (not the app-server).
+struct Client {
+    pid: u32,
+    args: Vec<String>,
+    cwd: PathBuf,
+    /// Session logs it holds open: only runs that don't go through the app-server do.
+    logs: Vec<PathBuf>,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clients() -> Vec<Client> {
+    let mut out = Vec::new();
+    for e in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        let dir = e.path();
+        if fs::read_to_string(dir.join("comm")).map(|c| c.trim() != "codex").unwrap_or(true) {
+            continue;
+        }
+        let args: Vec<String> = fs::read(dir.join("cmdline"))
+            .map(|b| b.split(|c| *c == 0).skip(1).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect())
+            .unwrap_or_default();
+        if args.iter().any(|a| a == "app-server" || a == "queue" || a == "agents") {
+            continue;
+        }
+        let Ok(cwd) = fs::read_link(dir.join("cwd")) else { continue };
+        let logs = fs::read_dir(dir.join("fd"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|f| fs::read_link(f.path()).ok())
+            .filter(|p| p.extension().is_some_and(|x| x == "jsonl") && p.to_string_lossy().contains("/sessions/"))
+            .collect();
+        out.push(Client { pid, args, cwd, logs });
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn clients() -> Vec<Client> {
+    let Ok(processes) = Command::new("pgrep").args(["-x", "codex"]).output() else { return Vec::new() };
+    let mut clients = Vec::new();
+    for pid in String::from_utf8_lossy(&processes.stdout).lines() {
+        let Ok(number) = pid.parse() else { continue };
+        let Ok(ps) = Command::new("ps").args(["-ww", "-p", pid, "-o", "args="]).output() else { continue };
+        let command = String::from_utf8_lossy(&ps.stdout);
+        let args: Vec<_> = command.split_whitespace().skip(1).map(str::to_owned).collect();
+        if matches!(args.first().map(String::as_str), Some("app-server" | "queue" | "agents")) {
+            continue;
+        }
+        let Ok(files) = Command::new("/usr/sbin/lsof").args(["-nP", "-p", pid, "-Ffn"]).output() else { continue };
+        let mut cwd = None;
+        let mut logs = Vec::new();
+        let mut descriptor = "";
+        for line in std::str::from_utf8(&files.stdout).unwrap_or("").lines() {
+            if let Some(fd) = line.strip_prefix('f') {
+                descriptor = fd;
+            } else if let Some(name) = line.strip_prefix('n') {
+                if descriptor == "cwd" {
+                    cwd = Some(PathBuf::from(name));
+                } else if name.contains("/sessions/") && name.ends_with(".jsonl") {
+                    logs.push(PathBuf::from(name));
+                }
+            }
+        }
+        if let Some(cwd) = cwd {
+            clients.push(Client { pid: number, args, cwd, logs });
+        }
+    }
+    clients
+}
+
+// ---------- session logs ----------
+
+/// The command inside an `exec` script (`cmd:"…"`), else the start of the input.
+fn brief(name: &str, input: &str) -> String {
+    let cmd = input.split_once("cmd:\"").map(|(_, rest)| rest.split("\",").next().unwrap_or(rest)).unwrap_or(input);
+    one_line(&format!("{name}: {}", cmd.replace("\\n", " ").replace("\\\"", "\"")))
+}
+
+/// Conversation lines from a rollout: what you typed, Codex's replies, and tool calls.
+pub fn parse_feed(text: &str, keep: usize, root: Option<&Path>) -> Tail {
+    let mut out = Vec::new();
+    let mut updated = None;
+    let mut tools: Vec<Vec<String>> = Vec::new();
+    let mut busy = false;
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let p = &v["payload"];
+        let kind = p["type"].as_str().unwrap_or("");
+        let at = v["timestamp"].as_str().map(str::to_string);
+        if at.is_some() {
+            updated = at.clone();
+        }
+        match (v["type"].as_str().unwrap_or(""), kind) {
+            ("event_msg", "task_started") => busy = true,
+            ("event_msg", "task_complete" | "turn_aborted") => busy = false,
+            ("response_item", "message") => {
+                let who = match p["role"].as_str() {
+                    Some("user") => "you",
+                    Some("assistant") => "codex",
+                    _ => continue,
+                };
+                for part in p["content"].as_array().into_iter().flatten() {
+                    let t = part["text"].as_str().unwrap_or("").trim();
+                    // Injected context arrives as user messages.
+                    if !t.is_empty() && !t.starts_with('<') && !t.starts_with("# AGENTS.md") {
+                        out.push(FeedLine { at: at.clone(), who, text: message(t) });
+                    }
+                }
+            }
+            ("response_item", "function_call" | "custom_tool_call") => {
+                let input = p["input"].as_str().or_else(|| p["arguments"].as_str()).unwrap_or("");
+                out.push(FeedLine { at: at.clone(), who: "tool", text: brief(p["name"].as_str().unwrap_or("tool"), input) });
+                if let Some(root) = root {
+                    tools.push(projects_in(&Value::String(input.to_string()), root));
+                }
+            }
+            _ => {}
+        }
+    }
+    let skip = out.len().saturating_sub(keep);
+    Tail { feed: out.split_off(skip), updated, touched: rank_projects(&tools), busy }
+}
+
+fn session(root: &Path, id: &str, cwd: PathBuf, kind: &str, status: &str) -> Session {
+    Session {
+        agent: "codex",
+        id: id.chars().skip(id.len().saturating_sub(8)).collect(),
+        session_id: id.to_string(),
+        kind: kind.into(),
+        name: None,
+        status: status.into(),
+        project: project_of(root, &cwd),
+        working_in: project_of(root, &cwd),
+        touched: Vec::new(),
+        cwd,
+        started_at: None,
+        pid: None,
+        pane: None,
+        updated: None,
+        needs: None,
+        suggested_reply: None,
+        feed: Vec::new(),
+        messages: Vec::new(),
+    }
+}
+
+fn add_log(s: &mut Session, log: &Path, keep: usize, root: &Path) -> bool {
+    let Some(t) = tail_cached(log, keep, root, parse_feed) else { return false };
+    s.feed = t.feed;
+    s.updated = t.updated;
+    s.touched = t.touched.into_iter().filter(|(n, _)| root.join(n).is_dir()).collect();
+    if let Some((top, _)) = s.touched.first() {
+        s.working_in = Some(top.clone());
+    }
+    t.busy
+}
+
+/// Which process has each thread open: by the id on its command line, else by folder (newest
+/// thread first). Returns one entry per thread, in the order given.
+fn assign(threads: &[(String, PathBuf)], clients: &[(u32, Vec<String>, PathBuf)]) -> Vec<Option<u32>> {
+    let mut out = vec![None; threads.len()];
+    let mut used = vec![false; clients.len()];
+    for by_id in [true, false] {
+        for (i, (id, cwd)) in threads.iter().enumerate() {
+            if out[i].is_some() {
+                continue;
+            }
+            let found = clients.iter().enumerate().find(|(n, (_, args, dir))| {
+                !used[*n] && if by_id { args.contains(id) } else { dir == cwd }
+            });
+            if let Some((n, c)) = found {
+                out[i] = Some(c.0);
+                used[n] = true;
+            }
+        }
+    }
+    out
+}
+
+/// Every live Codex session.
+pub fn list(root: &Path, feed_lines: usize) -> Vec<Session> {
+    let mut threads = loaded_threads();
+    // Not your sessions: title generators and sub-agents.
+    threads.retain(|t| t["ephemeral"] != true && t["parentThreadId"].is_null());
+    threads.sort_by_key(|t| std::cmp::Reverse(t["updatedAt"].as_i64()));
+    let procs = clients();
+    let keys: Vec<(String, PathBuf)> = threads
+        .iter()
+        .map(|t| (t["id"].as_str().unwrap_or("").to_string(), PathBuf::from(t["cwd"].as_str().unwrap_or(""))))
+        .collect();
+    let open: Vec<_> = procs.iter().filter(|c| c.logs.is_empty()).map(|c| (c.pid, c.args.clone(), c.cwd.clone())).collect();
+    let mut out = Vec::new();
+    for ((t, (id, cwd)), pid) in threads.iter().zip(&keys).zip(assign(&keys, &open)) {
+        let flags = t["status"]["activeFlags"].as_array().cloned().unwrap_or_default();
+        let status = match t["status"]["type"].as_str() {
+            Some("active") if !flags.is_empty() => "blocked",
+            Some("active") => "busy",
+            Some("idle") => "idle",
+            _ => "other",
+        };
+        if id.is_empty() || (pid.is_none() && !matches!(status, "busy" | "blocked")) {
+            continue;
+        }
+        let mut s = session(root, id, cwd.clone(), "interactive", status);
+        s.pid = pid;
+        s.name = t["name"].as_str().or_else(|| t["preview"].as_str()).map(one_line).filter(|n| !n.is_empty());
+        if status == "blocked" {
+            let approval = flags.iter().any(|f| f == "waitingOnApproval");
+            s.needs = Some(if approval { "for your approval" } else { "for your input" }.into());
+        }
+        if let Some(log) = t["path"].as_str() {
+            add_log(&mut s, Path::new(log), feed_lines, root);
+        }
+        s.started_at = t["createdAt"].as_i64().map(|v| v * 1000);
+        out.push(s);
+    }
+    for c in &procs {
+        for log in &c.logs {
+            // rollout-<date>-<uuid>.jsonl
+            let stem = log.file_stem().and_then(|n| n.to_str()).unwrap_or("");
+            let Some(id) = stem.len().checked_sub(36).and_then(|i| stem.get(i..)) else { continue };
+            if keys.iter().any(|(k, _)| k == id) {
+                continue;
+            }
+            let mut s = session(root, id, c.cwd.clone(), "exec", "idle");
+            s.pid = Some(c.pid);
+            if add_log(&mut s, log, feed_lines, root) {
+                s.status = "busy".into();
+            }
+            if s.updated.is_none() {
+                s.updated = fs::metadata(log).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| crate::store::utc(d.as_secs() as i64));
+            }
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Whether Codex has a session log for this thread id (any date), i.e. it's a Codex session.
+pub fn has_thread(thread_id: &str) -> bool {
+    let Some(dir) = codex_home().map(|h| h.join("sessions")) else { return false };
+    let suffix = format!("{thread_id}.jsonl");
+    let mut stack = vec![dir];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+            let name = e.file_name();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(e.path());
+            } else if name.to_string_lossy().ends_with(&suffix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Queue a message for a session; Codex delivers it (right away if the session is idle).
+pub fn queue(thread_id: &str, text: &str) -> io::Result<()> {
+    let out = Command::new("codex").args(["queue", "--thread", thread_id, "--message", &format!("[Hot Swap] {text}")]).output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("codex queue: {}", String::from_utf8_lossy(&out.stderr).trim())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_round_trip_and_fragments_join() {
+        let mut wire = vec![0x01, 2, b'h', b'e']; // first fragment
+        wire.extend([0x89, 0]); // a ping in between
+        wire.extend([0x80, 3, b'l', b'l', b'o']);
+        assert_eq!(read_message(&mut wire.as_slice()).unwrap(), "hello");
+        let mut sent = Vec::new();
+        write_frame(&mut sent, &"x".repeat(200)).unwrap();
+        assert_eq!(&sent[..4], &[0x81, 0xfe, 0, 200]);
+        assert_eq!(sent.len(), 208);
+    }
+
+    #[test]
+    fn threads_match_processes_by_id_then_folder() {
+        let t = |id: &str, dir: &str| (id.to_string(), PathBuf::from(dir));
+        let c = |pid: u32, arg: &str, dir: &str| (pid, vec![arg.to_string()], PathBuf::from(dir));
+        let threads = [t("new", "/p/a"), t("old", "/p/a"), t("closed", "/p/b")];
+        assert_eq!(assign(&threads, &[c(1, "x", "/p/a")]), vec![Some(1), None, None]);
+        assert_eq!(assign(&threads, &[c(1, "old", "/elsewhere"), c(2, "x", "/p/a")]), vec![Some(2), Some(1), None]);
+    }
+
+    #[test]
+    fn feed_keeps_conversation_tools_and_turn_state() {
+        let log = r#"{"timestamp":"t1","type":"event_msg","payload":{"type":"task_started"}}
+{"timestamp":"t2","type":"response_item","payload":{"type":"message","role":"developer","content":[{"text":"rules"}]}}
+{"timestamp":"t3","type":"response_item","payload":{"type":"message","role":"user","content":[{"text":"<environment_context>"}]}}
+{"timestamp":"t4","type":"response_item","payload":{"type":"message","role":"user","content":[{"text":"fix it"}]}}
+{"timestamp":"t5","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"tools.exec_command({cmd:\"ls /root/demo/src\",x:1})"}}
+{"timestamp":"t6","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":"done"}]}}"#;
+        let t = parse_feed(log, 10, Some(Path::new("/root")));
+        let lines: Vec<_> = t.feed.iter().map(|f| (f.who, f.text.as_str())).collect();
+        assert_eq!(lines, vec![("you", "fix it"), ("tool", "exec: ls /root/demo/src"), ("codex", "done")]);
+        assert_eq!(t.touched, vec![("demo".to_string(), 1)]);
+        assert!(t.busy);
+    }
+}

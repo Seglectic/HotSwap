@@ -1,0 +1,545 @@
+//! Start: run one agent on the active console item (decision 0008). It runs `claude` or `codex`
+//! in the project folder, in your tmux window named after the project (a free shell pane, else a
+//! new split), else in a window of the detached `hotswap` session (created if missing), so the run is visible, attachable, and picked up by the session code
+//! like any other. Without tmux, Claude falls back to `claude --bg`. Only ever called from an
+//! explicit click.
+
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::Path;
+use std::process::Command;
+
+pub const TMUX_SESSION: &str = "hotswap";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Agent {
+    Claude,
+    Codex,
+    /// A local model served by Ollama, driven by whichever agent program is installed: Codex
+    /// (`codex --oss --local-provider ollama`) if it's there, else Claude Code pointed at
+    /// Ollama's Anthropic-compatible endpoint. Own default model and permissions in the pickers.
+    Ollama,
+}
+
+impl Agent {
+    /// The name used in settings (`agent_modes`, `agent_models`) and history.
+    pub fn key(self) -> &'static str {
+        match self {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+            Agent::Ollama => "ollama",
+        }
+    }
+
+    /// The program that actually runs, for everything keyed on a session's agent: delivering
+    /// messages, the installed skill, process detection. Ollama runs inside Codex when Codex is
+    /// installed, otherwise inside Claude Code.
+    pub fn harness(self) -> &'static str {
+        self.harness_with(has_program("codex"))
+    }
+
+    pub fn harness_with(self, codex_installed: bool) -> &'static str {
+        match self {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+            Agent::Ollama => if codex_installed { "codex" } else { "claude" },
+        }
+    }
+}
+
+/// Is `name` installed (PATH or the usual install folders)?
+fn has_program(name: &str) -> bool {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+    crate::deps::find_in(name, &crate::deps::search_dirs(&home)).is_some()
+}
+
+/// `Default` leaves the agent's own settings alone; `Auto` lets it act without asking for
+/// routine steps (Claude's auto mode, Codex's automatic approval review), never a bypass;
+/// `Full` is the agent's own bypass (no permission prompts, and for Codex no sandbox), chosen
+/// per run by the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Default,
+    Auto,
+    Full,
+}
+
+/// What Start did, kept with the active item.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Run {
+    pub agent: Agent,
+    pub mode: Mode,
+    /// `hotswap:3`, or `background` without tmux.
+    pub target: String,
+    /// tmux pane id (`%41`), used to find the session again.
+    #[serde(default)]
+    pub pane: Option<String>,
+    pub started_at: String,
+    /// HEAD when the run started, for the review's "commits since" list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// When it was last sent back; handoffs before this belong to an earlier round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_back_at: Option<String>,
+    /// Paths that were already uncommitted at Start, so Review can tell them from the run's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirty_at_start: Vec<String>,
+}
+
+/// The first message: the objective, then how to work in this repo.
+/// `cli` is the path of the `hotswap` command (the app binary), which may not be on PATH.
+/// `skill`: the `hotswap` skill is installed for this agent, so the posting-back conventions
+/// live there and the prompt only names it.
+/// `feedback` is the note from a send-back whose session had ended, so the new run picks it up.
+pub fn prompt(project: &str, objective: &str, item: Option<&str>, external: bool, cli: &str, feedback: Option<&str>, skill: bool) -> String {
+    if skill {
+        // One line; the skill holds the conventions, and every delivery adds the `[Hot Swap]`
+        // prefix: `D17 Edit cards (plan/PLAN.md#D17, own project)`.
+        let kind = if external { "external project" } else { "own project" };
+        let mut p = match item {
+            Some(item) => format!("{objective} ({item}, {kind})"),
+            None => format!("{objective} ({kind})"),
+        };
+        if let Some(f) = feedback {
+            p.push_str(&format!("\nSent back earlier: {f}"));
+        }
+        return p;
+    }
+    let mut p = format!("Objective (from Hot Swap, project {project}): {objective}");
+    if let Some(item) = item {
+        p.push_str(&format!("\nPlan item: {item}"));
+    }
+    if let Some(f) = feedback {
+        p.push_str(&format!("\nAn earlier run was reviewed and sent back: {f}"));
+    }
+    p.push_str("\n\n");
+    p.push_str(if external {
+        "This project isn't the user's own. Follow this repo's own conventions (AGENTS.md / CLAUDE.md / README / TASKS.md). Add no plan/ files, and don't commit or push unless the user asks."
+    } else {
+        "Work from plan/ (PLAN.md for the item, decisions/ for context) and log the session in plan/PROGRESS.md as the format in its header says, failed attempts included, ending with a handoff. Don't commit or push unless the user asks."
+    });
+    p.push_str(&format!(" When you finish or get stuck, post back with `{cli} log --tried … --outcome … --next …`; put every question for the user (blocking ones, and any \"should I…?\" you'd end a reply with) through `{cli} ask \"…\"`, since they may be reading Hot Swap rather than this terminal, and wait for the answer, which arrives as a [Hot Swap] message."));
+    p
+}
+
+/// One item of a Run together batch, with the worker the user picked for it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchItem {
+    #[serde(default)]
+    pub item_id: Option<String>,
+    pub label: String,
+    pub worker: crate::squad::Worker,
+}
+
+/// Run together (D5): several items of one project for one squad lead, from one base commit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Batch {
+    pub items: Vec<BatchItem>,
+    /// The commit the user saw in the preview; every worktree starts here.
+    #[serde(default)]
+    pub base: Option<String>,
+}
+
+/// The first message for a squad lead: the usual prompt for the primary item, then the batch
+/// and how to run it with `hotswap squad`.
+pub fn squad_prompt(project: &str, batch: &Batch, external: bool, cli: &str, feedback: Option<&str>, skill: bool) -> String {
+    let primary = batch.items.first().map_or("", |i| i.label.as_str());
+    let objective = format!("lead a squad on {} item{} together, starting with: {primary}", batch.items.len(), if batch.items.len() == 1 { "" } else { "s" });
+    let mut p = prompt(project, &objective, batch.items.first().and_then(|i| i.item_id.as_deref()), external, cli, feedback, skill);
+    let worker = |w: crate::squad::Worker| if w == crate::squad::Worker::Codex { "codex" } else { "claude" };
+    p.push_str("\n\nItems (the user picked a worker for each):");
+    for i in &batch.items {
+        p.push_str(&format!("\n- {} → {}{}", i.label, worker(i.worker), i.item_id.as_deref().map(|id| format!(" (--item {id})")).unwrap_or_default()));
+    }
+    let base = batch.base.as_deref().map(|b| format!(" --base {b}")).unwrap_or_default();
+    if skill {
+        // How to lead is in the skill's Squad section.
+        p.push_str(&format!("\n\nYou're the squad lead (see the skill's Squad section). Start tickets with `squad run JOB{base}`."));
+        return p;
+    }
+    p.push_str(&format!("\n\nYou're the lead: don't do the items yourself. Read the plan and code enough to write each worker a self-contained brief (context, what to do, files not to touch, when it's done), split an item further if it's big, and keep tickets independent so they merge cleanly. Create each with `{cli} squad ticket JOB \"title\" --worker W --item ID --file brief.md` and start it with `{cli} squad run JOB{base}`"));
+    if batch.base.is_some() {
+        p.push_str(" (every worktree starts at that base commit, which the user saw before starting; uncommitted changes in the checkout aren't in it)");
+    }
+    p.push_str(&format!(". Watch `{cli} squad status`, post decisions and blockers with `{cli} squad say`, and check `{cli} squad inbox` between steps for the user's messages. Workers never commit. When every ticket is in review or stuck, merge the batch with `{cli} squad merge` (it needs a clean checkout; each merged item goes to Review for the user), send a ticket that misses its brief back to its worker first, then log one handoff with `{cli} log` saying what merged and what didn't, and stop. The user reviews each item afterwards; a send-back comes to you."));
+    p
+}
+
+/// The agent's command line.
+pub fn command(agent: Agent, mode: Mode, name: &str, prompt: &str, model: Option<&str>) -> Vec<String> {
+    command_with(agent, agent.harness(), mode, name, prompt, model)
+}
+
+/// `harness`: "claude" or "codex", the program that runs it (only differs from the agent for Ollama).
+pub fn command_with(agent: Agent, harness: &str, mode: Mode, name: &str, prompt: &str, model: Option<&str>) -> Vec<String> {
+    let codex = harness == "codex";
+    let mut c: Vec<String> = if codex {
+        // Codex's sandbox writes only to the workspace; `hotswap log` / `ask` write to Hot Swap's
+        // data folder, so that one is added (nothing else).
+        vec!["codex".into(), "--add-dir".into(), crate::store::default_data_dir().display().to_string()]
+    } else if agent == Agent::Ollama {
+        // Claude Code against Ollama's Anthropic-compatible endpoint.
+        ["env", "ANTHROPIC_BASE_URL=http://localhost:11434", "ANTHROPIC_AUTH_TOKEN=ollama", "ANTHROPIC_API_KEY=", "claude", "-n", name].iter().map(|s| s.to_string()).collect()
+    } else {
+        vec!["claude".into(), "-n".into(), name.into()]
+    };
+    if agent == Agent::Ollama && codex {
+        c.extend(["--oss".into(), "--local-provider".into(), "ollama".into()]);
+    }
+    match (mode, codex) {
+        (Mode::Default, _) => {}
+        (Mode::Auto, false) => c.extend(["--permission-mode".into(), "auto".into()]),
+        (Mode::Auto, true) => c.push("--approve-for-me".into()),
+        (Mode::Full, false) => c.push("--dangerously-skip-permissions".into()),
+        (Mode::Full, true) => c.push("--dangerously-bypass-approvals-and-sandbox".into()),
+    }
+    if let Some(model) = model.filter(|m| !m.is_empty()) {
+        c.extend(["--model".into(), model.into()]);
+    }
+    c.push(prompt.into());
+    c
+}
+
+fn tmux(args: &[&str]) -> io::Result<std::process::Output> {
+    Command::new("tmux").args(args).output()
+}
+
+/// One tmux pane, as Start sees it when choosing where to run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TmuxPane {
+    pub session: String,
+    pub window: String,
+    pub window_name: String,
+    pub id: String,
+    pub command: String,
+    /// The pane you're looking at (active pane of the active window in an attached session).
+    pub in_view: bool,
+    /// Its session has a client attached (you're using it).
+    pub attached: bool,
+}
+
+/// Where a run goes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Place {
+    /// An idle shell pane in the project's window: the agent replaces the shell, which comes back
+    /// when the agent exits.
+    Free { pane: String, target: String },
+    /// The project's window, no free pane: split a new one.
+    Split { window: String },
+    /// No window named after the project: a new one, named after it, in the session you're
+    /// attached to (opened in the background, so your view doesn't change).
+    NewWindow { session: String },
+    /// No attached session either: a new window in the `hotswap` session.
+    Own,
+}
+
+const SHELLS: &[&str] = &["bash", "zsh", "fish", "sh", "dash", "ksh", "nu", "tcsh"];
+
+fn tmux_panes() -> Vec<TmuxPane> {
+    let fmt = "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_id}\t#{pane_current_command}\t#{&&:#{session_attached},#{&&:#{window_active},#{pane_active}}}\t#{session_attached}";
+    let Ok(out) = tmux(&["list-panes", "-a", "-F", fmt]) else { return Vec::new() };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            // Hot Swap's own terminal views (D38) share the panes: never place into them.
+            (f.len() == 7 && !f[0].starts_with(crate::term::VIEW_PREFIX)).then(|| TmuxPane {
+                session: f[0].into(),
+                window: f[1].into(),
+                window_name: f[2].into(),
+                id: f[3].into(),
+                command: f[4].into(),
+                in_view: f[5] == "1",
+                attached: f[6] != "0",
+            })
+        })
+        .collect()
+}
+
+/// Pick where to run in `panes`: a window named after the project (yours before Hot Swap's
+/// own session), a free shell pane in it that you aren't looking at, else a split of it. With no
+/// such window, a new one in the session you're attached to (the one in view first), and only
+/// then Hot Swap's own session.
+pub fn place_in(panes: &[TmuxPane], project: &str) -> Place {
+    let mut windows: Vec<&TmuxPane> = panes.iter().filter(|p| p.window_name.eq_ignore_ascii_case(project)).collect();
+    windows.sort_by_key(|p| p.session == TMUX_SESSION);
+    let Some(first) = windows.first() else {
+        let mut attached: Vec<&TmuxPane> = panes.iter().filter(|p| p.attached && p.session != TMUX_SESSION).collect();
+        attached.sort_by_key(|p| !p.in_view);
+        return attached.first().map_or(Place::Own, |p| Place::NewWindow { session: p.session.clone() });
+    };
+    if let Some(free) = windows.iter().find(|p| SHELLS.contains(&p.command.as_str()) && !p.in_view) {
+        let index = free.window.clone();
+        return Place::Free { pane: free.id.clone(), target: format!("{}:{index}", free.session) };
+    }
+    Place::Split { window: format!("{}:{}", first.session, first.window) }
+}
+
+/// A plain shell for the project's Terminal tab when no agent is running there (F5): a shell
+/// pane in a window named after the project (yours before Hot Swap's own session), else None.
+pub fn shell_in(panes: &[TmuxPane], project: &str) -> Option<String> {
+    let named = |p: &&TmuxPane| p.window_name.eq_ignore_ascii_case(project);
+    let mut shells: Vec<&TmuxPane> = panes.iter().filter(named).filter(|p| SHELLS.contains(&p.command.as_str())).collect();
+    shells.sort_by_key(|p| p.session == TMUX_SESSION);
+    // Else the window Hot Swap made for it (a shell that's just starting doesn't show as one yet).
+    shells.first().copied().or_else(|| panes.iter().filter(named).find(|p| p.session == TMUX_SESSION)).map(|p| p.id.clone())
+}
+
+/// The pane id of a shell at the project, for the Terminal tab (F5): an existing shell in its
+/// window (see [`shell_in`]), else a new window named after the project in Hot Swap's own
+/// session, started in `dir`. A later Start finds that window and runs the agent in it.
+pub fn shell_pane(dir: &Path, project: &str) -> io::Result<String> {
+    if let Some(id) = shell_in(&tmux_panes(), project) {
+        return Ok(id);
+    }
+    let dir_s = dir.to_string_lossy();
+    let exists = tmux(&["has-session", "-t", TMUX_SESSION])?.status.success();
+    let target = format!("{TMUX_SESSION}:");
+    let mut args: Vec<&str> = if exists { vec!["new-window", "-d", "-t", &target] } else { vec!["new-session", "-d", "-s", TMUX_SESSION, "-x", "200", "-y", "50"] };
+    args.extend(["-n", project, "-c", &dir_s, "-P", "-F", "#{pane_id}"]);
+    let out = tmux(&args)?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!("tmux: {}", String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Where an agent running in Hot Swap's own session should go so you see it with your other
+/// work (F5): your window named after the project (the pane joins it), else the session you're
+/// attached to (the whole window moves; the one in view first). None: it stays.
+#[derive(Debug, PartialEq)]
+pub enum Adopt {
+    JoinWindow(String),
+    MoveTo(String),
+}
+
+pub fn adopt_to(panes: &[TmuxPane], pane_id: &str, project: &str) -> Option<Adopt> {
+    let me = panes.iter().find(|p| p.id == pane_id)?;
+    if me.session != TMUX_SESSION {
+        return None; // already somewhere of yours
+    }
+    if let Some(w) = panes.iter().find(|p| p.session != TMUX_SESSION && p.window_name.eq_ignore_ascii_case(project)) {
+        return Some(Adopt::JoinWindow(format!("{}:{}", w.session, w.window)));
+    }
+    let mut attached: Vec<&TmuxPane> = panes.iter().filter(|p| p.attached && p.session != TMUX_SESSION).collect();
+    attached.sort_by_key(|p| !p.in_view);
+    attached.first().map(|p| Adopt::MoveTo(p.session.clone()))
+}
+
+/// Move an agent's pane out of Hot Swap's own session to where [`adopt_to`] says, without
+/// stopping it (tmux moves the running pane or window; nothing restarts). Returns where it
+/// went (`session:window`), or None if it stays.
+pub fn adopt(pane_id: &str, project: &str) -> io::Result<Option<String>> {
+    let panes = tmux_panes();
+    let Some(to) = adopt_to(&panes, pane_id, project) else { return Ok(None) };
+    let out = match &to {
+        Adopt::JoinWindow(w) => tmux(&["join-pane", "-d", "-s", pane_id, "-t", w])?,
+        Adopt::MoveTo(session) => tmux(&["move-window", "-d", "-s", pane_id, "-t", &format!("{session}:")])?,
+    };
+    if !out.status.success() {
+        return Err(io::Error::other(format!("tmux: {}", String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    let at = tmux(&["display-message", "-p", "-t", pane_id, "#{session_name}:#{window_index}"])?;
+    Ok(Some(String::from_utf8_lossy(&at.stdout).trim().to_string()))
+}
+
+/// Quote for POSIX `sh` (tmux runs a single command string with `sh -c`).
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Start the agent in `dir`. Returns where it runs.
+pub fn start(dir: &Path, window: &str, agent: Agent, mode: Mode, prompt: &str, model: Option<&str>) -> io::Result<Run> {
+    let harness = agent.harness();
+    if agent == Agent::Ollama && !has_program(harness) {
+        return Err(io::Error::other("Ollama runs need Codex or Claude Code installed to drive the model"));
+    }
+    // Claude Code has no built-in local default, so give it the first model Ollama has.
+    let first;
+    let model = match (agent, harness, model.filter(|m| !m.is_empty())) {
+        (Agent::Ollama, "claude", None) => {
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+            first = crate::models::ollama(&home).into_iter().next().map(|m| m.id);
+            if first.is_none() {
+                return Err(io::Error::other("Ollama has no models: pull one (`ollama pull qwen3:8b`) and start `ollama serve`"));
+            }
+            first.as_deref()
+        }
+        (_, _, m) => m,
+    };
+    let cmd = command_with(agent, harness, mode, &format!("Hot Swap: {window}"), prompt, model);
+    let dir_s = dir.to_string_lossy();
+    let started_at = crate::store::now_utc();
+    let base = crate::check::head(dir);
+    let dirty = crate::check::uncommitted_paths(dir);
+    let has_tmux = Command::new("tmux").arg("-V").output().is_ok_and(|o| o.status.success());
+    if !has_tmux {
+        if harness != "claude" || agent == Agent::Ollama {
+            return Err(io::Error::other("Codex and Ollama runs need tmux (they have no background mode)"));
+        }
+        let mut bg = cmd.clone();
+        bg.insert(1, "--bg".into());
+        let out = Command::new(&bg[0]).args(&bg[1..]).current_dir(dir).output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string()));
+        }
+        return Ok(Run { agent, mode, target: "background".into(), pane: None, started_at, base, sent_back_at: None, dirty_at_start: dirty.clone() });
+    }
+    let fail = |out: std::process::Output| io::Error::other(format!("tmux: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    let printed = "#{session_name}:#{window_index} #{pane_id}";
+    let out = match place_in(&tmux_panes(), window) {
+        Place::Free { pane, target } => {
+            // Replace the idle shell with the agent; the shell comes back when it exits.
+            let line = format!("{}; exec \"${{SHELL:-/bin/sh}}\"", cmd.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" "));
+            let out = tmux(&["respawn-pane", "-k", "-t", &pane, "-c", &dir_s, &line])?;
+            if !out.status.success() {
+                return Err(fail(out));
+            }
+            return Ok(Run { agent, mode, target, pane: Some(pane), started_at, base, sent_back_at: None, dirty_at_start: dirty.clone() });
+        }
+        Place::Split { window: w } => {
+            // More than one argument after the options: tmux runs it directly, no shell quoting.
+            let mut args = vec!["split-window", "-d", "-t", &w, "-c", &dir_s, "-P", "-F", printed];
+            args.extend(cmd.iter().map(String::as_str));
+            tmux(&args)?
+        }
+        Place::NewWindow { session } => {
+            let target = format!("{session}:");
+            let mut args = vec!["new-window", "-d", "-t", &target, "-n", window, "-c", &dir_s, "-P", "-F", printed];
+            args.extend(cmd.iter().map(String::as_str));
+            tmux(&args)?
+        }
+        Place::Own => {
+            let exists = tmux(&["has-session", "-t", TMUX_SESSION])?.status.success();
+            let target = format!("{TMUX_SESSION}:");
+            let mut args: Vec<&str> = if exists {
+                vec!["new-window", "-d", "-t", &target]
+            } else {
+                vec!["new-session", "-d", "-s", TMUX_SESSION, "-x", "200", "-y", "50"]
+            };
+            args.extend(["-n", window, "-c", &dir_s, "-P", "-F", printed]);
+            args.extend(cmd.iter().map(String::as_str));
+            tmux(&args)?
+        }
+    };
+    if !out.status.success() {
+        return Err(fail(out));
+    }
+    let printed = String::from_utf8_lossy(&out.stdout);
+    let mut it = printed.split_whitespace();
+    let target = it.next().unwrap_or(TMUX_SESSION).to_string();
+    Ok(Run { agent, mode, target, pane: it.next().map(str::to_string), started_at, base, sent_back_at: None, dirty_at_start: dirty.clone() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preamble_follows_ownership_and_mode_adds_only_safe_flags() {
+        let own = prompt("HotSwap", "D1 Start", Some("plan/PLAN.md#D1"), false, "/x/hotswap", None, false);
+        assert!(own.contains("plan/PROGRESS.md") && own.contains("plan/PLAN.md#D1") && own.contains("`/x/hotswap log"));
+        let ext = prompt("beta", "fix the build", None, true, "hotswap", Some("tests fail"), false);
+        let short = prompt("HotSwap", "D1 Start", None, false, "/x/hotswap", None, true);
+        assert_eq!(short, "D1 Start (own project)");
+        assert_eq!(prompt("HotSwap", "D17 Edit cards", Some("plan/PLAN.md#D17"), false, "h", Some("too small"), true), "D17 Edit cards (plan/PLAN.md#D17, own project)\nSent back earlier: too small");
+        assert_eq!(prompt("beta", "x", None, true, "h", None, true), "x (external project)");
+        assert!(ext.contains("sent back: tests fail") && !own.contains("sent back"));
+        assert!(ext.contains("Add no plan/ files") && !ext.contains("PROGRESS.md"));
+        let c = command(Agent::Claude, Mode::Auto, "n", "p", None);
+        assert_eq!(c, ["claude", "-n", "n", "--permission-mode", "auto", "p"]);
+        let data = crate::store::default_data_dir().display().to_string();
+        assert_eq!(command(Agent::Codex, Mode::Default, "n", "p", None), ["codex", "--add-dir", data.as_str(), "p"]);
+        assert!(command(Agent::Codex, Mode::Auto, "n", "p", None).contains(&"--approve-for-me".to_string()));
+        let all: Vec<String> = [Agent::Claude, Agent::Codex].iter().flat_map(|a| command(*a, Mode::Auto, "n", "p", None)).collect();
+        assert!(!all.iter().any(|a| a.contains("dangerously") || a.contains("bypass")));
+        // Full access only when chosen.
+        assert!(command(Agent::Codex, Mode::Full, "n", "p", None).contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+        assert!(command(Agent::Claude, Mode::Full, "n", "p", None).contains(&"--dangerously-skip-permissions".to_string()));
+        assert_eq!(command(Agent::Claude, Mode::Default, "n", "p", Some("sonnet")), ["claude", "-n", "n", "--model", "sonnet", "p"]);
+        assert_eq!(
+            command_with(Agent::Ollama, "codex", Mode::Auto, "n", "p", Some("qwen3:8b")),
+            ["codex", "--add-dir", data.as_str(), "--oss", "--local-provider", "ollama", "--approve-for-me", "--model", "qwen3:8b", "p"]
+        );
+        assert_eq!((Agent::Ollama.key(), Agent::Ollama.harness_with(true), Agent::Ollama.harness_with(false), Agent::Claude.harness_with(true)), ("ollama", "codex", "claude", "claude"));
+        assert_eq!(
+            command_with(Agent::Ollama, "claude", Mode::Full, "n", "p", Some("qwen3:8b")),
+            ["env", "ANTHROPIC_BASE_URL=http://localhost:11434", "ANTHROPIC_AUTH_TOKEN=ollama", "ANTHROPIC_API_KEY=", "claude", "-n", "n", "--dangerously-skip-permissions", "--model", "qwen3:8b", "p"]
+        );
+        assert_eq!(command(Agent::Codex, Mode::Default, "n", "p", Some("gpt-6")), ["codex", "--add-dir", data.as_str(), "--model", "gpt-6", "p"]);
+    }
+
+    #[test]
+    fn agents_in_hot_swaps_session_move_to_yours() {
+        let p = |session: &str, window: &str, name: &str, id: &str, in_view: bool, attached: bool| TmuxPane {
+            session: session.into(), window: window.into(), window_name: name.into(), id: id.into(), command: "claude".into(), in_view, attached,
+        };
+        let mine = p(TMUX_SESSION, "3", "HotSwap", "%9", false, false);
+        // Nothing attached of yours: it stays.
+        assert_eq!(adopt_to(&[mine.clone()], "%9", "HotSwap"), None);
+        // Already in your session: stays.
+        assert_eq!(adopt_to(&[p("main", "1", "HotSwap", "%1", true, true)], "%1", "HotSwap"), None);
+        // Your attached session (the one in view first)…
+        let panes = [mine.clone(), p("old", "1", "x", "%2", false, true), p("main", "2", "notes", "%3", true, true)];
+        assert_eq!(adopt_to(&panes, "%9", "HotSwap"), Some(Adopt::MoveTo("main".into())));
+        // …but your window named after the project wins: the pane joins it.
+        let panes = [mine, p("main", "2", "notes", "%3", true, true), p("work", "4", "hotswap", "%4", false, false)];
+        assert_eq!(adopt_to(&panes, "%9", "HotSwap"), Some(Adopt::JoinWindow("work:4".into())));
+        assert_eq!(adopt_to(&panes, "%77", "HotSwap"), None);
+    }
+
+    #[test]
+    fn the_terminal_shell_is_a_shell_in_the_projects_window() {
+        let p = |session: &str, name: &str, id: &str, command: &str| TmuxPane {
+            session: session.into(), window: "1".into(), window_name: name.into(), id: id.into(), command: command.into(), in_view: false, attached: false,
+        };
+        assert_eq!(shell_in(&[p("main", "notes", "%1", "bash")], "HotSwap"), None);
+        assert_eq!(shell_in(&[p("main", "HotSwap", "%2", "claude")], "HotSwap"), None); // an agent in your window, not a shell
+        assert_eq!(shell_in(&[p(TMUX_SESSION, "HotSwap", "%6", "")], "HotSwap").as_deref(), Some("%6")); // Hot Swap's, still starting
+        let panes = [p(TMUX_SESSION, "HotSwap", "%3", "zsh"), p("main", "hotswap", "%4", "bash"), p("main", "HotSwap", "%5", "vim")];
+        assert_eq!(shell_in(&panes, "HotSwap").as_deref(), Some("%4")); // yours before Hot Swap's own
+        assert_eq!(shell_in(&panes[..1], "HotSwap").as_deref(), Some("%3"));
+    }
+
+    #[test]
+    fn runs_go_to_the_projects_own_window_first() {
+        let p = |session: &str, window: &str, name: &str, id: &str, command: &str, in_view: bool| TmuxPane {
+            session: session.into(), window: window.into(), window_name: name.into(), id: id.into(), command: command.into(), in_view, attached: in_view,
+        };
+        // No window named after the project: a new one in the session you're attached to…
+        let other = [p("old", "1", "x", "%7", "bash", false), p("main", "1", "notes", "%1", "bash", true)];
+        assert_eq!(place_in(&other, "HotSwap"), Place::NewWindow { session: "main".into() });
+        // …and Hot Swap's own session only when nothing is attached (or only `hotswap` is).
+        assert_eq!(place_in(&[p("main", "1", "notes", "%1", "bash", false)], "HotSwap"), Place::Own);
+        let mut own = p(TMUX_SESSION, "1", "seggalis", "%5", "bash", true);
+        own.attached = true;
+        assert_eq!(place_in(&[own], "HotSwap"), Place::Own);
+        // Your window, a free shell you aren't looking at: use it (yours before `hotswap:`).
+        let panes = [
+            p(TMUX_SESSION, "1", "HotSwap", "%9", "bash", false),
+            p("main", "2", "hotswap", "%2", "bash", true),
+            p("main", "2", "hotswap", "%3", "zsh", false),
+        ];
+        assert_eq!(place_in(&panes, "HotSwap"), Place::Free { pane: "%3".into(), target: "main:2".into() });
+        // Only busy panes, or the one you're typing in: split the window.
+        let busy = [p("main", "2", "HotSwap", "%2", "bash", true), p("main", "2", "HotSwap", "%4", "vim", false)];
+        assert_eq!(place_in(&busy, "HotSwap"), Place::Split { window: "main:2".into() });
+        assert_eq!(sh_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn squad_prompt_lists_items_workers_and_base() {
+        use crate::squad::Worker;
+        let b = Batch { items: vec![BatchItem { item_id: Some("plan/PLAN.md#U12".into()), label: "U12 Markdown".into(), worker: Worker::Codex }, BatchItem { item_id: None, label: "Fix scroll".into(), worker: Worker::Claude }], base: Some("abc123".into()) };
+        let p = squad_prompt("HotSwap", &b, false, "/x/hotswap", None, false);
+        assert!(p.starts_with("Objective (from Hot Swap, project HotSwap): lead a squad on 2 items together, starting with: U12 Markdown\nPlan item: plan/PLAN.md#U12"));
+        assert!(p.contains("- U12 Markdown → codex (--item plan/PLAN.md#U12)\n- Fix scroll → claude\n"));
+        assert!(p.contains("`/x/hotswap squad run JOB --base abc123`"));
+        assert!(p.contains("Workers never commit"));
+        // With the skill: the items and base, and a pointer to the skill instead of the how-to.
+        let short = squad_prompt("HotSwap", &b, false, "/x/hotswap", None, true);
+        assert!(short.contains("- Fix scroll → claude") && short.contains("`squad run JOB --base abc123`") && !short.contains("Workers never commit"));
+    }
+}

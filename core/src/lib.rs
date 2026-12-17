@@ -1,0 +1,31 @@
+//! Hot Swap core: scanning, colour metadata, Project Check, repo record adapters,
+//! and Hot Swap's own store (ids, next steps, layout, console, history).
+//! No rendering here. Front ends (desktop, VR, an HTTP client) are clients of this crate.
+
+pub mod board;
+pub mod check;
+pub mod cli;
+pub mod codex;
+pub mod create;
+pub mod deps;
+pub mod directory;
+pub mod inbox;
+pub mod integrations;
+pub mod models;
+pub mod pasted;
+pub mod records;
+pub mod review;
+pub mod scan;
+pub mod skill;
+pub mod squad;
+pub mod sessions;
+pub mod start;
+pub mod usage;
+pub mod store;
+pub mod term;
+
+pub use board::{build as build_board, Card};
+pub use check::{check, GitState};
+pub use directory::{shell_for_icon, Shell};
+pub use scan::{scan, Entry};
+pub use store::{default_data_dir, resolve_root, HistoryEntry, ProjectMeta, Question, QueueRef, Settings, State, Store};

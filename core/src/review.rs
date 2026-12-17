@@ -1,0 +1,150 @@
+//! Review: what a finished run left behind, for the user's accept or send-back decision.
+//! Read-only: git's documented read commands and Hot Swap's own history. Nothing here
+//! commits, merges or writes to the checkout; accepting is the user's call, and merging
+//! stays the user's own step.
+
+use crate::check::{git, head};
+use crate::start::Run;
+use crate::HistoryEntry;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+const MAX_COMMITS: usize = 30;
+const MAX_CHANGES: usize = 40;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Review {
+    /// The start of this round: the run's start, or its last send-back.
+    pub since: String,
+    /// What the agent posted back this round (`hotswap log`), oldest first.
+    pub handoffs: Vec<HistoryEntry>,
+    /// HEAD at start and now, when the folder is a git checkout.
+    pub base: Option<String>,
+    pub head: Option<String>,
+    /// `short-hash subject`, newest first, for commits since `base`.
+    pub commits: Vec<String>,
+    /// Uncommitted changes as `git status --porcelain` lines (`XY path`).
+    pub changes: Vec<String>,
+    /// Of `changes`, the paths that were already uncommitted at Start.
+    pub before_start: Vec<String>,
+    /// More commits or changes than listed.
+    pub truncated: bool,
+}
+
+/// A run's review as it stood at its handoff (F7), kept so a card reviewed later (after the
+/// queue moved on and the active slot was cleared, D45) still shows its commits and changes,
+/// not the next item's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub at: String,
+    pub project_id: String,
+    /// The plan item, `source#id`.
+    pub item: String,
+    pub review: Review,
+}
+
+/// The newest snapshot for a plan item (`source#id`, or a bare id matching its end).
+pub fn latest<'a>(snaps: &'a [Snapshot], project_id: &str, item: &str) -> Option<&'a Snapshot> {
+    let id = item.rsplit('#').next().unwrap_or(item);
+    snaps.iter().rev().find(|s| s.project_id == project_id && (s.item == item || s.item.rsplit('#').next() == Some(id)))
+}
+
+/// Entries an agent (not the user) logged on this project at or after `since`.
+/// Timestamps are all `YYYY-MM-DDTHH:MM:SSZ`, so they compare as strings.
+pub fn handoffs(history: &[HistoryEntry], project_id: &str, since: &str) -> Vec<HistoryEntry> {
+    history.iter().filter(|e| e.project_id == project_id && e.actor != "me" && e.at.as_str() >= since).cloned().collect()
+}
+
+pub fn review(dir: &Path, history: &[HistoryEntry], project_id: &str, run: &Run) -> Review {
+    let since = run.sent_back_at.clone().unwrap_or_else(|| run.started_at.clone());
+    let now = head(dir);
+    let mut truncated = false;
+    let commits = match (&run.base, &now) {
+        (Some(b), Some(h)) if b != h => {
+            let range = format!("{b}..{h}");
+            let n = format!("-{}", MAX_COMMITS + 1);
+            let mut c: Vec<String> = git(dir, &["log", &n, "--format=%h %s", &range]).unwrap_or_default().lines().map(str::to_string).collect();
+            truncated |= c.len() > MAX_COMMITS;
+            c.truncate(MAX_COMMITS);
+            c
+        }
+        _ => Vec::new(),
+    };
+    let mut changes: Vec<String> = if now.is_some() || run.base.is_some() {
+        git(dir, &["status", "--porcelain"]).unwrap_or_default().lines().map(str::to_string).collect()
+    } else {
+        Vec::new()
+    };
+    truncated |= changes.len() > MAX_CHANGES;
+    changes.truncate(MAX_CHANGES);
+    let before_start = changes.iter().map(|c| crate::check::porcelain_path(c).to_string()).filter(|p| run.dirty_at_start.contains(p)).collect();
+    Review { handoffs: handoffs(history, project_id, &since), since, base: run.base.clone(), head: now, commits, changes, before_start, truncated }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::start::{Agent, Mode};
+    use std::fs;
+    use std::process::Command;
+
+    fn entry(at: &str, actor: &str, project: &str) -> HistoryEntry {
+        HistoryEntry { at: at.into(), actor: actor.into(), project_id: project.into(), item_id: None, tried: "t".into(), outcome: String::new(), next: String::new(), link: None }
+    }
+
+    #[test]
+    fn handoffs_are_this_rounds_agent_posts_only() {
+        let h = [
+            entry("2026-12-15T10:00:00Z", "claude", "p"), // before the round
+            entry("2026-12-15T11:00:00Z", "me", "p"),     // the user's own note
+            entry("2026-12-15T11:05:00Z", "codex", "q"),  // another project
+            entry("2026-12-15T11:10:00Z", "claude", "p"),
+        ];
+        let got = handoffs(&h, "p", "2026-12-15T11:00:00Z");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].at, "2026-12-15T11:10:00Z");
+    }
+
+    #[test]
+    fn lists_commits_since_base_and_uncommitted_files() {
+        let dir = std::env::temp_dir().join("hotswap-tests-review");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let g = |args: &[&str]| {
+            let ok = Command::new("git").arg("-C").arg(&dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).status().unwrap().success();
+            assert!(ok, "git {args:?}");
+        };
+        g(&["init", "-q"]);
+        fs::write(dir.join("a"), "1").unwrap();
+        g(&["add", "a"]);
+        g(&["commit", "-qm", "base"]);
+        let base = head(&dir).unwrap();
+        fs::write(dir.join("a"), "2").unwrap();
+        g(&["commit", "-qam", "agent work"]);
+        fs::write(dir.join("b"), "new").unwrap();
+
+        let run = Run { agent: Agent::Claude, mode: Mode::Default, target: "hotswap:1".into(), pane: None, started_at: "2026-12-15T11:00:00Z".into(), base: Some(base), sent_back_at: None, dirty_at_start: vec!["c".into()] };
+        fs::write(dir.join("c"), "mine").unwrap();
+        let r = review(&dir, &[], "p", &run);
+        assert_eq!(r.commits.len(), 1);
+        assert!(r.commits[0].ends_with(" agent work"));
+        assert_eq!(r.changes, ["?? b", "?? c"]);
+        assert_eq!(r.before_start, ["c"]);
+        assert!(!r.truncated && r.handoffs.is_empty());
+        // Nothing was written: HEAD moved only by our own commit, and b is still untracked.
+        assert_eq!(r.head, head(&dir));
+    }
+
+    #[test]
+    fn latest_snapshot_per_item() {
+        let rv = Review { since: "s".into(), handoffs: vec![], base: None, head: None, commits: vec![], changes: vec![], before_start: vec![], truncated: false };
+        let snap = |at: &str, p: &str, item: &str| Snapshot { at: at.into(), project_id: p.into(), item: item.into(), review: rv.clone() };
+        let snaps = [snap("1", "p", "plan/PLAN.md#F1"), snap("2", "p", "plan/PLAN.md#F2"), snap("3", "p", "plan/PLAN.md#F1"), snap("4", "q", "plan/PLAN.md#F1")];
+        assert_eq!(latest(&snaps, "p", "plan/PLAN.md#F1").map(|s| s.at.as_str()), Some("3"));
+        assert_eq!(latest(&snaps, "p", "F2").map(|s| s.at.as_str()), Some("2"));
+        assert!(latest(&snaps, "p", "F9").is_none());
+        // Round-trips through the store's JSON lines.
+        let back: Snapshot = serde_json::from_str(&serde_json::to_string(&snaps[0]).unwrap()).unwrap();
+        assert_eq!(back, snaps[0]);
+    }
+}
