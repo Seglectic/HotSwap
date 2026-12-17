@@ -24,8 +24,14 @@ jobs:
         timeout-minutes: 8
         env:
           TERM: xterm-256color
-        # One thread, names printed as each test starts: a hang shows which test it was.
-        run: cargo test -p hotswap-core -- --test-threads=1 --nocapture
+        # Output goes through a file: some tests leave a worker process behind (a deliberately
+        # silent `sleep`), and one holding the step's pipe open keeps the step from ending.
+        run: |
+          set +e
+          cargo test -p hotswap-core -- --test-threads=1 --nocapture > "$RUNNER_TEMP/test.log" 2>&1
+          status=$?
+          cat "$RUNNER_TEMP/test.log"
+          exit $status
       - uses: actions/setup-node@v4
         with:
           node-version: 20
